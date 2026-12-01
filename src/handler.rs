@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::key;
 use crate::models::{ModelRegistry, DEFAULT_MODEL_NAME};
+use crate::normalize;
 use crate::overflow::rewrite_overflow_response;
 use crate::vibe::{self, VibeIdentity};
 
@@ -65,6 +66,11 @@ pub struct AppState {
     /// Optional key clients must present to the proxy itself.
     pub proxy_api_key: Option<String>,
     pub models: ModelRegistry,
+    /// URL of a remotely scraped `models.json` catalog merged into
+    /// `/v1/models`; empty disables remote discovery.
+    pub discovery_url: Option<String>,
+    /// Cached `{ttl, ids}` from the last successful discovery fetch.
+    pub discovery_cache: Mutex<Option<(std::time::Instant, Vec<String>)>>,
     /// The vibe fingerprint stamped onto forwarded requests.
     pub vibe: VibeIdentity,
     /// Chat-completion request count per affinity id, for vibe's
@@ -141,70 +147,133 @@ fn map_request_model(models: &ModelRegistry, body: &mut Value) {
     }
 }
 
-/// Merge Vibe's model ids into the upstream /models listing, always
-/// returning the OpenAI `{"object": "list", "data": [...]}` shape.
+/// How long a successful remote-discovery fetch is trusted.
+const DISCOVERY_TTL: Duration = Duration::from_secs(60);
+
+/// Merge the upstream /models listing with model ids discovered from the
+/// community-scraped `mistral-models` catalog and the proxy's own registry,
+/// always returning the OpenAI `{"object": "list", "data": [...]}` shape.
 async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
     if let Err(resp) = check_auth(state, headers) {
         return *resp;
     }
-    let Some(key) = key::resolve_api_key() else {
-        return openai_error(
-            StatusCode::BAD_GATEWAY,
-            "no Mistral API key available; run `vibe --setup` first".to_string(),
-            "server_error",
-        );
-    };
 
-    let upstream: Option<Value> = match state
-        .client
-        .get(format!("{}/models", state.api_base))
-        .bearer_auth(&key)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
-            Err(e) => {
-                warn!("error reading upstream /models body: {e}");
-                None
+    let mut data: Vec<Value> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    // Live upstream listing first: it carries rich metadata per model.
+    if let Some(key) = key::resolve_api_key() {
+        match state
+            .client
+            .get(format!("{}/models", state.api_base))
+            .bearer_auth(&key)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(bytes) = resp.bytes().await {
+                    if let Ok(Value::Object(ref obj)) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(Value::Array(items)) = obj.get("data") {
+                            for item in items {
+                                if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
+                                    push_model(&mut data, &mut seen, id, "mistralai");
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        },
-        Ok(resp) => {
-            warn!("upstream /models returned {}", resp.status());
-            None
-        }
-        Err(e) => {
-            warn!("upstream /models request failed: {e}");
-            None
-        }
-    };
-
-    // Mistral has at times returned a bare array; accept both shapes.
-    let mut data: Vec<Value> = match upstream {
-        Some(Value::Array(items)) => items,
-        Some(Value::Object(ref obj)) => match obj.get("data") {
-            Some(Value::Array(items)) => items.clone(),
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-
-    let known: Vec<String> = data
-        .iter()
-        .filter_map(|m| m.get("id").and_then(|i| i.as_str()))
-        .map(str::to_string)
-        .collect();
-    for id in &state.models.ids {
-        if !known.iter().any(|k| k == id) {
-            data.push(serde_json::json!({
-                "id": id,
-                "object": "model",
-                "owned_by": "mistral-vibe",
-            }));
+            Ok(resp) => warn!("upstream /models returned {}", resp.status()),
+            Err(e) => warn!("upstream /models request failed: {e}"),
         }
     }
 
+    // Discovery cache: ids scraped from docs.mistral.ai by the
+    // mistral-models project, so partner models show up before the API
+    // itself lists them.
+    for id in discovered_ids(state).await {
+        push_model(&mut data, &mut seen, &id, "mistral-models");
+    }
+
+    // Local registry last, so config aliases always resolve in listings.
+    for id in &state.models.ids {
+        push_model(&mut data, &mut seen, id, "mistral-vibe");
+    }
+
     Json(serde_json::json!({ "object": "list", "data": data })).into_response()
+}
+
+/// Insert `id` into the listing unless it is already present.
+fn push_model(data: &mut Vec<Value>, seen: &mut Vec<String>, id: &str, owned_by: &str) {
+    if seen.iter().any(|k| k == id) {
+        return;
+    }
+    seen.push(id.to_string());
+    data.push(serde_json::json!({
+        "id": id,
+        "object": "model",
+        "owned_by": owned_by,
+    }));
+}
+
+/// Model ids from the remote discovery catalog, served from the cache when
+/// fresh and refreshed otherwise. Failures fall back to the last known list.
+async fn discovered_ids(state: &AppState) -> Vec<String> {
+    let Some(url) = state.discovery_url.as_deref() else {
+        return Vec::new();
+    };
+    {
+        let cache = state.discovery_cache.lock().unwrap();
+        if let Some((at, ids)) = cache.as_ref() {
+            if at.elapsed() < DISCOVERY_TTL {
+                return ids.clone();
+            }
+        }
+    }
+    match state.client.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(doc) => {
+                let ids: Vec<String> = doc["models"]
+                    .as_array()
+                    .map(|models| {
+                        models
+                            .iter()
+                            .filter_map(|m| m.get("api_ids").and_then(|a| a.as_array()))
+                            .flat_map(|ids| {
+                                ids.iter().filter_map(|i| i.as_str()).map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut cache = state.discovery_cache.lock().unwrap();
+                *cache = Some((std::time::Instant::now(), ids.clone()));
+                ids
+            }
+            Err(e) => {
+                warn!("discovery parse failed for {url}: {e}");
+                cached_ids(state)
+            }
+        },
+        Ok(resp) => {
+            warn!("discovery fetch {url} returned {}", resp.status());
+            cached_ids(state)
+        }
+        Err(e) => {
+            warn!("discovery fetch {url} failed: {e}");
+            cached_ids(state)
+        }
+    }
+}
+
+/// The last successfully discovered ids, if any.
+fn cached_ids(state: &AppState) -> Vec<String> {
+    state
+        .discovery_cache
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|(_, ids)| ids.clone())
+        .unwrap_or_default()
 }
 
 /// The transparent forwarder for every other route.
@@ -264,6 +333,7 @@ async fn forward(
             Some(mut v) => {
                 map_request_model(&state.models, &mut v);
                 if is_chat_completions {
+                    normalize::sanitize_request(&mut v);
                     let call_type = match headers
                         .get(CALL_TYPE_HEADER)
                         .and_then(|v| v.to_str().ok())
@@ -426,7 +496,70 @@ async fn forward(
         }
     }
 
-    // Relay the upstream body as it arrives, so SSE streams stay live.
+    // Chat completions get Mistral's chunk-array content rewritten to the
+    // OpenAI-compatible shape (string content + reasoning_content) on the fly.
+    if is_chat_completions {
+        if !stream_requested {
+            // Buffer the JSON body and rewrite message.content.
+            if let Ok(body_bytes) = upstream_resp.bytes().await {
+                if let Ok(mut v) = serde_json::from_slice::<Value>(&body_bytes) {
+                    normalize::normalize_completion(&mut v);
+                    if let Ok(rewritten) = serde_json::to_vec(&v) {
+                        let mut resp2 = Response::builder().status(status);
+                        {
+                            let hm = resp2.headers_mut().unwrap();
+                            for (name, value) in upstream_headers.iter() {
+                                let lower = name.as_str().to_ascii_lowercase();
+                                if RESP_DROP_HEADERS.contains(&lower.as_str()) {
+                                    continue;
+                                }
+                                if let (Ok(n), Ok(val)) = (
+                                    HeaderName::from_bytes(name.as_str().as_bytes()),
+                                    HeaderValue::from_bytes(value.as_bytes()),
+                                ) {
+                                    hm.insert(n, val);
+                                }
+                            }
+                            hm.insert(header::CONTENT_LENGTH, HeaderValue::from(rewritten.len()));
+                        }
+                        return resp2.body(Body::from(rewritten)).unwrap();
+                    }
+                }
+                // Unparseable: relay original bytes.
+                let mut resp2 = Response::builder().status(status);
+                {
+                    let hm = resp2.headers_mut().unwrap();
+                    for (name, value) in upstream_headers.iter() {
+                        let lower = name.as_str().to_ascii_lowercase();
+                        if RESP_DROP_HEADERS.contains(&lower.as_str()) {
+                            continue;
+                        }
+                        if let (Ok(n), Ok(val)) = (
+                            HeaderName::from_bytes(name.as_str().as_bytes()),
+                            HeaderValue::from_bytes(value.as_bytes()),
+                        ) {
+                            hm.insert(n, val);
+                        }
+                    }
+                }
+                return resp2.body(Body::from(body_bytes)).unwrap();
+            }
+            return openai_error(
+                StatusCode::BAD_GATEWAY,
+                "Failed to read upstream response body".to_string(),
+                "server_error",
+            );
+        }
+        // Streaming: rewrite SSE lines on the fly so the stream stays live.
+        let stream = normalize::SseNormalizer::new(
+            upstream_resp
+                .bytes_stream()
+                .map(|r| r.map_err(std::io::Error::other)),
+        );
+        return response.body(Body::from_stream(stream)).unwrap();
+    }
+
+    // Non-chat responses pass through untouched.
     let stream = upstream_resp
         .bytes_stream()
         .map(|r| r.map_err(std::io::Error::other));
