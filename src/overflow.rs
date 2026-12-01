@@ -29,20 +29,11 @@ pub fn rewrite_overflow_response(status: StatusCode, body: &[u8]) -> Option<Resp
         Err(_) => return None,
     };
 
-    let obj = match parsed.as_object() {
-        Some(o) => o,
-        None => return None,
-    };
+    let obj = parsed.as_object()?;
 
-    let message = obj
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let message = obj.get("message").and_then(|v| v.as_str()).unwrap_or("");
 
-    let error_type = obj
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let error_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
     // Check if this is a Mistral overflow error
     let is_overflow = error_type == MISTRAL_OVERFLOW_TYPE
@@ -85,7 +76,9 @@ pub fn rewrite_overflow_response(status: StatusCode, body: &[u8]) -> Option<Resp
     Response::builder()
         .status(StatusCode::BAD_REQUEST)
         .header("content-type", "application/json")
-        .body(axum::body::Body::from(serde_json::to_vec(&rewritten).unwrap()))
+        .body(axum::body::Body::from(
+            serde_json::to_vec(&rewritten).unwrap(),
+        ))
         .ok()
 }
 
@@ -101,12 +94,14 @@ fn extract_token_counts(message: &str) -> Option<(String, String)> {
     let right = parts[1].trim();
 
     // Extract numbers from left and right parts
-    let left_num = left.split_whitespace().last().and_then(|s| {
-        s.parse::<u64>().ok().map(|n| n.to_string())
-    });
-    let right_num = right.split_whitespace().next().and_then(|s| {
-        s.parse::<u64>().ok().map(|n| n.to_string())
-    });
+    let left_num = left
+        .split_whitespace()
+        .last()
+        .and_then(|s| s.parse::<u64>().ok().map(|n| n.to_string()));
+    let right_num = right
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u64>().ok().map(|n| n.to_string()));
 
     match (left_num, right_num) {
         (Some(l), Some(r)) => Some((l, r)),
@@ -135,7 +130,7 @@ mod tests {
         let bytes = serde_json::to_vec(&body).unwrap();
         let response = rewrite_overflow_response(StatusCode::BAD_REQUEST, &bytes);
         assert!(response.is_some());
-        
+
         let response = response.unwrap();
         let status = response.status();
         assert_eq!(status, StatusCode::BAD_REQUEST);

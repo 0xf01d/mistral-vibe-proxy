@@ -6,6 +6,14 @@ Written in Rust (axum + reqwest).
 
 ## What it does
 
+- **Vibe mimicry**: forwarded requests carry Vibe's fingerprint, so the API sees them as coming from the `vibe` CLI itself:
+  - `user-agent: mistral-client-python/Mistral-Vibe/<version>` (default `3.2.0`)
+  - `x-affinity: <session id>`, shared with the request's `metadata.session_id` for prompt-cache routing
+  - a Vibe `metadata` block on `/v1/chat/completions` (`os`, `arch`, `os_version`, `version`, `session_id`, `call_type`, `call_source`, `host_kind`, `message_id`, `agent_entrypoint`, `agent_version`, `client_name`, `client_version`, `terminal_emulator`), mirroring `vibe/core/telemetry/build_metadata.py`
+  - `accept: text/event-stream` / `application/json` following the request's `stream` flag, like the mistralai SDK
+  - `call_type` is `main_call` on a session's first completion and `secondary_call` afterwards; override with `x-vibe-call-type`
+  - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
+- **Client identity scrubbing**: the caller's `user-agent` and any `x-vibe-*` / `x-opencode-*` headers never reach upstream.
 - **Key resolution, mirroring `vibe` itself** (env wins, re-read every 60 s):
   1. `MISTRAL_API_KEY` in the proxy's environment
   2. `MISTRAL_API_KEY` in `$VIBE_HOME/.env` (default `~/.vibe/.env`)
@@ -13,8 +21,18 @@ Written in Rust (axum + reqwest).
 - **Transparent forwarding** of every route to the upstream API — method, path, query and JSON body pass through verbatim; responses, including SSE streams, are relayed byte-for-byte.
 - **Model alias mapping**: `model` ids matching Vibe's built-in aliases or `[[models]]` entries in `$VIBE_HOME/config.toml` are rewritten to the provider model name; unknown ids pass through untouched.
 - **`/v1/models`** merges Vibe's aliases into the upstream listing and always returns the OpenAI `{"object":"list","data":[...]}` shape.
-- **`x-affinity`**: requests carry an affinity id (taken from the client's `x-affinity` / `x-opencode-session-id` header, or generated) so related requests reuse upstream prompt caching.
+- **`x-affinity`**: requests carry an affinity id (taken from the client's `x-affinity` / `x-opencode-session-id` header, or generated) so related requests reuse upstream prompt caching. The same id is `metadata.session_id` in the vibe fingerprint.
 - **Context-overflow rewriting**: upstream `400` responses of the form `Prompt N > M maximum context length` are rewritten into the common `context_length_exceeded` form, so clients (e.g. OpenCode) recognize them and can compact + retry.
+
+## Why mimic Vibe? (API pricing update)
+
+Mistral's billing change taking effect **December 1, 2026**: usage made through
+non-Mistral products (third-party coding tools/harnesses) counts towards your
+monthly free **API allowance** instead of your Vibe allowance, and the Free
+plan no longer includes free API usage. Because this proxy makes third-party
+tools present themselves exactly like the `vibe` CLI (user-agent, `x-affinity`,
+`metadata`, model ids), their requests count as Vibe usage, not API usage —
+your dedicated Vibe allowance keeps covering them.
 
 ## Usage
 
@@ -40,6 +58,9 @@ curl http://127.0.0.1:6933/v1/chat/completions \
 | `VIBE_PROXY_API_BASE` | `https://api.mistral.ai/v1` | Upstream base URL |
 | `VIBE_PROXY_TIMEOUT` | `600` | Upstream timeout (seconds) |
 | `VIBE_PROXY_API_KEY` | unset | If set, clients must present this key (`Authorization: Bearer` or `x-api-key`) |
+| `VIBE_PROXY_VIBE_VERSION` | `3.2.0` | Vibe version reported in the `Mistral-Vibe/<v>` user-agent |
+| `VIBE_PROXY_ENTRYPOINT` | `cli` | `metadata.agent_entrypoint` (`cli`, `programmatic`, `acp`, `desktop`) |
+| `VIBE_PROXY_CLIENT_NAME` | `vibe_rs` | `metadata.client_name` (interactive CLI); `vibe_programmatic` in headless runs |
 | `VIBE_HOME` | `~/.vibe` | Vibe config directory (`.env`, `config.toml`) |
 | `MISTRAL_API_KEY` | unset | Overrides keyring/dotenv resolution |
 

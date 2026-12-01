@@ -6,23 +6,25 @@
 //! `model` field and maps the alias onto the name, so OpenAI clients can use
 //! Vibe's alias vocabulary.
 //!
-//! Model IDs served to Mistral Vibe subscriptions. Per /v1/models these are aliases:
-//! - mistral-vibe-cli-latest -> Mistral Medium
-//! - mistral-vibe-cli-with-tools -> Mistral Medium
-//! - mistral-vibe-cli-fast -> Mistral Small
+//! Model IDs served to Vibe subscriptions (vibe 3.2.0, `vibe_schema.py`):
+//! the default active model is `mistral-large-4-0` ("Mistral Large 4"); the
+//! `mistral-vibe-cli-*` ids remain valid aliases (`mistral-vibe-cli-latest`
+//! -> Mistral Medium 3.5, `-fast` and `-with-tools` for the utility/web-search
+//! routes).
 
 use std::collections::HashMap;
 
 use crate::key::vibe_home;
 
 /// The model id vibe's default config sends to api.mistral.ai.
-pub const DEFAULT_MODEL_NAME: &str = "mistral-vibe-cli-latest";
+pub const DEFAULT_MODEL_NAME: &str = "mistral-large-4-0";
 
 /// Vibe model specifications with their actual Mistral model mappings
 pub const VIBE_MODELS: &[(&str, &str)] = &[
-    ("mistral-vibe-cli-latest", "mistral-medium-latest"),
-    ("mistral-vibe-cli-with-tools", "mistral-medium-latest"),
-    ("mistral-vibe-cli-fast", "mistral-small-latest"),
+    ("mistral-large-4-0", "mistral-large-4-0"),
+    ("mistral-vibe-cli-latest", "mistral-vibe-cli-latest"),
+    ("mistral-vibe-cli-fast", "mistral-vibe-cli-fast"),
+    ("mistral-vibe-cli-with-tools", "mistral-vibe-cli-with-tools"),
 ];
 
 #[derive(Clone)]
@@ -60,7 +62,10 @@ impl ModelRegistry {
             return Self { aliases, ids };
         };
         let Ok(cfg) = raw.parse::<toml::Table>() else {
-            tracing::warn!("could not parse {}; model aliases ignored", config_path.display());
+            tracing::warn!(
+                "could not parse {}; model aliases ignored",
+                config_path.display()
+            );
             return Self { aliases, ids };
         };
         let Some(models) = cfg.get("models").and_then(|m| m.as_array()) else {
@@ -71,10 +76,7 @@ impl ModelRegistry {
             let Some(name) = table.get("name").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let alias = table
-                .get("alias")
-                .and_then(|v| v.as_str())
-                .unwrap_or(name);
+            let alias = table.get("alias").and_then(|v| v.as_str()).unwrap_or(name);
             aliases.insert(alias.to_string(), name.to_string());
             aliases.insert(name.to_string(), name.to_string());
             for id in [&alias.to_string(), &name.to_string()] {

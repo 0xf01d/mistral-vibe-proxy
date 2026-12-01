@@ -28,7 +28,10 @@ struct Cache {
     at: Option<Instant>,
 }
 
-static CACHE: Mutex<Cache> = Mutex::new(Cache { value: None, at: None });
+static CACHE: Mutex<Cache> = Mutex::new(Cache {
+    value: None,
+    at: None,
+});
 
 pub fn vibe_home() -> std::path::PathBuf {
     if let Ok(home) = std::env::var("VIBE_HOME") {

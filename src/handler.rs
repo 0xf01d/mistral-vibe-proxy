@@ -10,7 +10,9 @@
 //! - Forwards x-affinity header (or uses a generated session ID) for Mistral's prompt cache
 //! - Rewrites Mistral's context overflow errors to OpenCode-compatible format
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -26,16 +28,23 @@ use uuid::Uuid;
 use crate::key;
 use crate::models::{ModelRegistry, DEFAULT_MODEL_NAME};
 use crate::overflow::rewrite_overflow_response;
+use crate::vibe::{self, VibeIdentity};
 
 /// Request headers never forwarded upstream.
-const HOP_HEADERS: [&str; 6] = [
+const HOP_HEADERS: [&str; 7] = [
     "host",
     "authorization",
     "content-length",
     "connection",
     "accept-encoding",
     "transfer-encoding",
+    "user-agent",
 ];
+
+/// Request-header prefixes never forwarded upstream: proxy-local control
+/// headers (`x-vibe-*` overrides, OpenCode session ids), not part of vibe's
+/// fingerprint.
+const HOP_HEADER_PREFIXES: [&str; 2] = ["x-vibe-", "x-opencode-"];
 
 /// Response headers never relayed downstream.
 const RESP_DROP_HEADERS: [&str; 2] = ["content-length", "transfer-encoding"];
@@ -46,6 +55,9 @@ const AFFINITY_HEADER: &str = "x-affinity";
 /// Header name for OpenCode session ID
 const SESSION_ID_HEADER: &str = "x-opencode-session-id";
 
+/// Per-request override of vibe's call attribution (`x-vibe-call-type`).
+const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
+
 pub struct AppState {
     pub client: reqwest::Client,
     /// Upstream base, e.g. `https://api.mistral.ai/v1` (no trailing slash).
@@ -53,6 +65,11 @@ pub struct AppState {
     /// Optional key clients must present to the proxy itself.
     pub proxy_api_key: Option<String>,
     pub models: ModelRegistry,
+    /// The vibe fingerprint stamped onto forwarded requests.
+    pub vibe: VibeIdentity,
+    /// Chat-completion request count per affinity id, for vibe's
+    /// `main_call` / `secondary_call` attribution.
+    pub call_counters: Mutex<HashMap<String, u32>>,
 }
 
 fn openai_error(status: StatusCode, message: String, err_type: &str) -> Response {
@@ -65,7 +82,7 @@ fn openai_error(status: StatusCode, message: String, err_type: &str) -> Response
         .into_response()
 }
 
-fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Box<Response>> {
     let Some(expected) = state.proxy_api_key.as_deref() else {
         return Ok(());
     };
@@ -81,11 +98,11 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     if bearer == Some(expected) || alt == Some(expected) {
         Ok(())
     } else {
-        Err(openai_error(
+        Err(Box::new(openai_error(
             StatusCode::UNAUTHORIZED,
             "Invalid API key".to_string(),
             "invalid_request_error",
-        ))
+        )))
     }
 }
 
@@ -102,20 +119,24 @@ fn upstream_path(path: &str) -> &str {
 }
 
 /// Rewrite the `model` field of a chat/completions request body: Vibe aliases
-/// and `vibe-default` map onto the provider model name; everything else
-/// passes through untouched (unknown Mistral ids stay valid).
+/// map onto the provider model name, a missing `model` gets vibe's default,
+/// and everything else passes through untouched (unknown Mistral ids stay
+/// valid).
 fn map_request_model(models: &ModelRegistry, body: &mut Value) {
-    let Some(model) = body.get("model").and_then(|m| m.as_str()) else {
-        return;
-    };
-    let resolved = if model == "vibe-default" {
-        DEFAULT_MODEL_NAME.to_string()
-    } else {
-        models.resolve(model)
-    };
-    if resolved != model {
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("model".to_string(), Value::String(resolved));
+    if let Some(obj) = body.as_object_mut() {
+        match obj.get("model").and_then(|m| m.as_str()) {
+            Some(model) if model != "vibe-default" => {
+                let resolved = models.resolve(model);
+                if resolved != model {
+                    obj.insert("model".to_string(), Value::String(resolved));
+                }
+            }
+            _ => {
+                obj.insert(
+                    "model".to_string(),
+                    Value::String(DEFAULT_MODEL_NAME.to_string()),
+                );
+            }
         }
     }
 }
@@ -124,7 +145,7 @@ fn map_request_model(models: &ModelRegistry, body: &mut Value) {
 /// returning the OpenAI `{"object": "list", "data": [...]}` shape.
 async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
     if let Err(resp) = check_auth(state, headers) {
-        return resp;
+        return *resp;
     }
     let Some(key) = key::resolve_api_key() else {
         return openai_error(
@@ -141,15 +162,13 @@ async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => {
-            match resp.bytes().await {
-                Ok(bytes) => serde_json::from_slice(&bytes).ok(),
-                Err(e) => {
-                    warn!("error reading upstream /models body: {e}");
-                    None
-                }
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(e) => {
+                warn!("error reading upstream /models body: {e}");
+                None
             }
-        }
+        },
         Ok(resp) => {
             warn!("upstream /models returned {}", resp.status());
             None
@@ -189,9 +208,16 @@ async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
 }
 
 /// The transparent forwarder for every other route.
-async fn forward(state: &AppState, method: Method, path: String, query: Option<String>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+async fn forward(
+    state: &AppState,
+    method: Method,
+    path: String,
+    query: Option<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
     if let Err(resp) = check_auth(state, &headers) {
-        return resp;
+        return *resp;
     }
     let Some(key) = key::resolve_api_key() else {
         return openai_error(
@@ -208,23 +234,14 @@ async fn forward(state: &AppState, method: Method, path: String, query: Option<S
         url.push_str(q);
     }
 
-    // Model mapping applies only to the completion endpoints.
-    let body: axum::body::Bytes = if route.ends_with("/completions") {
-        match serde_json::from_slice::<Value>(&body) {
-            Ok(mut v) if v.is_object() => {
-                map_request_model(&state.models, &mut v);
-                serde_json::to_vec(&v)
-                    .map(axum::body::Bytes::from)
-                    .unwrap_or(body)
-            }
-            _ => body,
-        }
-    } else {
-        body
-    };
-
-    let (model, stream_requested) = serde_json::from_slice::<Value>(&body)
+    // Model mapping and vibe metadata apply only to the completion endpoints.
+    // `route` has no leading slash (see `upstream_path`).
+    let is_chat_completions = route == "chat/completions";
+    let parsed: Option<Value> = serde_json::from_slice::<Value>(&body)
         .ok()
+        .filter(|v| v.is_object());
+    let (model, stream_requested) = parsed
+        .as_ref()
         .map(|v| {
             (
                 v.get("model").and_then(|m| m.as_str()).map(str::to_string),
@@ -232,6 +249,66 @@ async fn forward(state: &AppState, method: Method, path: String, query: Option<S
             )
         })
         .unwrap_or((None, false));
+
+    // Session affinity, shared by the x-affinity header and the body's
+    // metadata.session_id, exactly like vibe routes one session's requests.
+    let affinity_value = headers
+        .get(AFFINITY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| headers.get(SESSION_ID_HEADER).and_then(|v| v.to_str().ok()))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let body: axum::body::Bytes = if route.ends_with("/completions") {
+        match parsed {
+            Some(mut v) => {
+                map_request_model(&state.models, &mut v);
+                if is_chat_completions {
+                    let call_type = match headers
+                        .get(CALL_TYPE_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(t) => t.to_string(),
+                        None => {
+                            // First LLM call of a session is main_call,
+                            // every follow-up secondary_call (vibe marks the
+                            // first call of each user turn; the proxy cannot
+                            // see turn boundaries, so it counts requests).
+                            let mut counters = state.call_counters.lock().unwrap();
+                            if counters.len() > 10_000 {
+                                counters.clear();
+                            }
+                            let n = counters.entry(affinity_value.clone()).or_insert(0);
+                            *n += 1;
+                            if *n == 1 {
+                                "main_call"
+                            } else {
+                                "secondary_call"
+                            }
+                            .to_string()
+                        }
+                    };
+                    let message_id = vibe::user_turn_message_id();
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "metadata".to_string(),
+                            state
+                                .vibe
+                                .request_metadata(&affinity_value, &call_type, &message_id),
+                        );
+                    }
+                }
+                serde_json::to_vec(&v)
+                    .map(axum::body::Bytes::from)
+                    .unwrap_or(body)
+            }
+            None => body,
+        }
+    } else {
+        body
+    };
     info!(
         "proxy request: {} /{}{} (model: {}, stream: {})",
         method,
@@ -242,29 +319,34 @@ async fn forward(state: &AppState, method: Method, path: String, query: Option<S
     );
 
     let mut req = state.client.request(method, &url).bearer_auth(&key);
-    
-    // Add x-affinity header for Mistral's prompt cache
-    // Try to get from x-affinity header first, then x-opencode-session-id, then generate a new one
-    let affinity_value = headers
-        .get(AFFINITY_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| {
-            headers
-                .get(SESSION_ID_HEADER)
-                .and_then(|v| v.to_str().ok())
-        })
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    
-    req = req.header(AFFINITY_HEADER, affinity_value);
-    
+
+    req = req.header(AFFINITY_HEADER, &affinity_value);
+    // Vibe's UA on every API call.
+    req = req.header(header::USER_AGENT, state.vibe.user_agent());
+    // The mistralai SDK sets Accept from the stream flag.
+    if is_chat_completions {
+        req = req.header(
+            header::ACCEPT,
+            if stream_requested {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        );
+    }
+
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if HOP_HEADERS.contains(&lower.as_str()) {
+        if HOP_HEADERS.contains(&lower.as_str())
+            || HOP_HEADER_PREFIXES.iter().any(|p| lower.starts_with(p))
+        {
             continue;
         }
         // Skip headers we've already set
-        if lower == AFFINITY_HEADER || lower == SESSION_ID_HEADER {
+        if lower == AFFINITY_HEADER
+            || lower == SESSION_ID_HEADER
+            || lower == header::ACCEPT.as_str()
+        {
             continue;
         }
         if let Ok(hv) = HeaderValue::from_bytes(value.as_bytes()) {
@@ -284,12 +366,12 @@ async fn forward(state: &AppState, method: Method, path: String, query: Option<S
         }
     };
 
-    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
-    
+    let status =
+        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+
     // Extract headers first, before any potential body consumption
     let upstream_headers = upstream_resp.headers().clone();
-    
+
     // For non-streaming BAD_REQUEST responses, check for overflow errors
     if status == StatusCode::BAD_REQUEST && !stream_requested {
         // Need to check for overflow errors - consume the body
@@ -347,7 +429,7 @@ async fn forward(state: &AppState, method: Method, path: String, query: Option<S
     // Relay the upstream body as it arrives, so SSE streams stay live.
     let stream = upstream_resp
         .bytes_stream()
-        .map(|r| r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)));
+        .map(|r| r.map_err(std::io::Error::other));
     response.body(Body::from_stream(stream)).unwrap()
 }
 
@@ -374,10 +456,7 @@ pub async fn proxy_any(
 }
 
 /// /v1/models with Vibe aliases merged in.
-pub async fn models_route(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Response {
+pub async fn models_route(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     list_models(&state, &headers).await
 }
 

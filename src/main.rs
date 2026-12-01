@@ -2,9 +2,11 @@ mod handler;
 mod key;
 mod models;
 mod overflow;
+mod vibe;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::routing::{any, get};
@@ -14,6 +16,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::handler::{build_client, AppState};
 use crate::models::ModelRegistry;
+use crate::vibe::VibeIdentity;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -46,11 +49,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .filter(|s| !s.is_empty());
 
     let model_registry = ModelRegistry::load();
+    let vibe_identity = VibeIdentity::load();
+    info!(
+        "vibe identity: {} (entrypoint: {}, client: {})",
+        vibe_identity.user_agent(),
+        vibe_identity.entrypoint,
+        vibe_identity.client_name
+    );
     let state = Arc::new(AppState {
         client: build_client(timeout),
         api_base,
         proxy_api_key,
         models: model_registry,
+        vibe: vibe_identity,
+        call_counters: Mutex::new(HashMap::new()),
     });
 
     info!(
@@ -58,7 +70,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         host,
         port,
         state.api_base,
-        if state.proxy_api_key.is_some() { "on" } else { "off" },
+        if state.proxy_api_key.is_some() {
+            "on"
+        } else {
+            "off"
+        },
         timeout.as_secs()
     );
 
