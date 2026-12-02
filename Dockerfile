@@ -4,7 +4,7 @@
 # in via webpki-roots at build time — so the runtime stage is a bare scratch
 # image holding one file. That also means the container cannot be exec'd into;
 # diagnose from the logs, which is all this proxy needs anyway.
-FROM rust:1.83-alpine AS build
+FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
