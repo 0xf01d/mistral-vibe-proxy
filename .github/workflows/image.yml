@@ -1,0 +1,48 @@
+# Build the proxy image and push it to ghcr, so a cluster can run it without a
+# local toolchain (the ops box has no cargo and no docker).
+#
+# Tags: `latest` (mutable, what the deployment tracks) plus `sha-<sha>`
+# (immutable, for pinning a known-good build). A redeploy is "rerun this
+# workflow, then let flux/dependabot-style bump pick the new digest".
+
+name: image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/image.yml'
+      - 'Dockerfile'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  push:
+    name: build + push
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
