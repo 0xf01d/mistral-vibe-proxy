@@ -11,7 +11,7 @@ Written in Rust (axum + reqwest).
   - `x-affinity: <session id>`, shared with the request's `metadata.session_id` for prompt-cache routing
   - a Vibe `metadata` block on `/v1/chat/completions` (`os`, `arch`, `os_version`, `version`, `session_id`, `call_type`, `call_source`, `host_kind`, `message_id`, `agent_entrypoint`, `agent_version`, `client_name`, `client_version`, `terminal_emulator`), mirroring `vibe/core/telemetry/build_metadata.py`
   - `accept: text/event-stream` / `application/json` following the request's `stream` flag, like the mistralai SDK
-  - `call_type` is `main_call` on a session's first completion and `secondary_call` afterwards; override with `x-vibe-call-type`
+  - `call_type` is `main_call` when the request opens a conversation (no assistant turn yet) and `secondary_call` otherwise; override with `x-vibe-call-type`
   - a missing `model` defaults to `mistral-large-4-0` (vibe 3.2.0's active model)
 - **Client identity scrubbing**: the caller's `user-agent` and any `x-vibe-*` / `x-opencode-*` headers never reach upstream.
 - **Key resolution, mirroring `vibe` itself** (env wins, re-read every 60 s):
@@ -20,7 +20,8 @@ Written in Rust (axum + reqwest).
   3. OS keyring via `secret-tool`: service `ai.mistral.vibe` (legacy `vibe`), account `MISTRAL_API_KEY`
 - **Transparent forwarding** of every route to the upstream API — method, path, query and JSON body pass through verbatim; responses, including SSE streams, are relayed byte-for-byte.
 - **Model alias mapping**: `model` ids matching Vibe's built-in aliases or `[[models]]` entries in `$VIBE_HOME/config.toml` are rewritten to the provider model name; unknown ids pass through untouched.
-- **`/v1/models`** merges Vibe's aliases into the upstream listing and always returns the OpenAI `{"object":"list","data":[...]}` shape.
+- **`/v1/models`** merges Vibe's aliases and a *vendored* model catalog (`data/models.json`, compiled into the binary) into the upstream listing, and always returns the OpenAI `{"object":"list","data":[...]}` shape. Refresh the catalog deliberately with `scripts/update-catalog.sh`; nothing is fetched from third parties at runtime.
+- **Retries**: `429`, `502`, `503` and `504` are re-sent up to 4 times with exponential backoff, honouring `Retry-After` (clamped to 1–30 s). Retries happen before any response byte is read, so a stream is never restarted mid-token.
 - **`x-affinity`**: requests carry an affinity id (taken from the client's `x-affinity` / `x-opencode-session-id` header, or generated) so related requests reuse upstream prompt caching. The same id is `metadata.session_id` in the vibe fingerprint.
 - **Context-overflow rewriting**: upstream `400` responses of the form `Prompt N > M maximum context length` are rewritten into the common `context_length_exceeded` form, so clients (e.g. OpenCode) recognize them and can compact + retry.
 
@@ -56,7 +57,7 @@ curl http://127.0.0.1:6933/v1/chat/completions \
 | `VIBE_PROXY_HOST` | `127.0.0.1` | Bind address |
 | `VIBE_PROXY_PORT` | `6933` | Listen port |
 | `VIBE_PROXY_API_BASE` | `https://api.mistral.ai/v1` | Upstream base URL |
-| `VIBE_PROXY_TIMEOUT` | `600` | Upstream timeout (seconds) |
+| `VIBE_PROXY_TIMEOUT` | `600` | Upstream *read* timeout (seconds): the longest silence tolerated between bytes, not a cap on a whole stream |
 | `VIBE_PROXY_API_KEY` | unset | If set, clients must present this key (`Authorization: Bearer` or `x-api-key`) |
 | `VIBE_PROXY_VIBE_VERSION` | `3.2.0` | Vibe version reported in the `Mistral-Vibe/<v>` user-agent |
 | `VIBE_PROXY_ENTRYPOINT` | `cli` | `metadata.agent_entrypoint` (`cli`, `programmatic`, `acp`, `desktop`) |

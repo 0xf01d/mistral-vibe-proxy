@@ -10,9 +10,7 @@
 //! - Forwards x-affinity header (or uses a generated session ID) for Mistral's prompt cache
 //! - Rewrites Mistral's context overflow errors to OpenCode-compatible format
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -25,6 +23,7 @@ use serde_json::Value;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::catalog;
 use crate::key;
 use crate::models::{ModelRegistry, DEFAULT_MODEL_NAME};
 use crate::normalize;
@@ -59,6 +58,12 @@ const SESSION_ID_HEADER: &str = "x-opencode-session-id";
 /// Per-request override of vibe's call attribution (`x-vibe-call-type`).
 const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 
+/// Largest request body the proxy will buffer. A long conversation with
+/// images sits far below this; anything above it is a client bug, not a
+/// request worth forwarding (and buffering it unbounded is how a proxy gets
+/// OOM-killed). The edge enforces its own, smaller, limit.
+const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
+
 pub struct AppState {
     pub client: reqwest::Client,
     /// Upstream base, e.g. `https://api.mistral.ai/v1` (no trailing slash).
@@ -66,16 +71,29 @@ pub struct AppState {
     /// Optional key clients must present to the proxy itself.
     pub proxy_api_key: Option<String>,
     pub models: ModelRegistry,
-    /// URL of a remotely scraped `models.json` catalog merged into
-    /// `/v1/models`; empty disables remote discovery.
-    pub discovery_url: Option<String>,
-    /// Cached `{ttl, ids}` from the last successful discovery fetch.
-    pub discovery_cache: Mutex<Option<(std::time::Instant, Vec<String>)>>,
     /// The vibe fingerprint stamped onto forwarded requests.
     pub vibe: VibeIdentity,
-    /// Chat-completion request count per affinity id, for vibe's
-    /// `main_call` / `secondary_call` attribution.
-    pub call_counters: Mutex<HashMap<String, u32>>,
+}
+
+/// Which call of a user turn this request is, for vibe's `call_type`
+/// metadata. Vibe marks the first LLM call of each user turn `main_call` and
+/// everything after it `secondary_call`; a proxy cannot see turn boundaries,
+/// so it uses the shape of the conversation instead: a request that starts a
+/// conversation (one user message, no assistant reply yet) opens the turn,
+/// everything else continues it. Deterministic, unlike request counting.
+fn call_type_from_body(body: &Value) -> &'static str {
+    let messages = match body.get("messages").and_then(|m| m.as_array()) {
+        Some(m) => m,
+        None => return "main_call",
+    };
+    let has_assistant = messages
+        .iter()
+        .any(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"));
+    if has_assistant {
+        "secondary_call"
+    } else {
+        "main_call"
+    }
 }
 
 fn openai_error(status: StatusCode, message: String, err_type: &str) -> Response {
@@ -147,12 +165,9 @@ fn map_request_model(models: &ModelRegistry, body: &mut Value) {
     }
 }
 
-/// How long a successful remote-discovery fetch is trusted.
-const DISCOVERY_TTL: Duration = Duration::from_secs(60);
-
-/// Merge the upstream /models listing with model ids discovered from the
-/// community-scraped `mistral-models` catalog and the proxy's own registry,
-/// always returning the OpenAI `{"object": "list", "data": [...]}` shape.
+/// Merge the upstream /models listing with the vendored catalog and the
+/// proxy's own registry, always returning the OpenAI
+/// `{"object": "list", "data": [...]}` shape.
 async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
     if let Err(resp) = check_auth(state, headers) {
         return *resp;
@@ -188,10 +203,10 @@ async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
         }
     }
 
-    // Discovery cache: ids scraped from docs.mistral.ai by the
-    // mistral-models project, so partner models show up before the API
-    // itself lists them.
-    for id in discovered_ids(state).await {
+    // Vendored catalog: ids scraped from docs.mistral.ai by the
+    // mistral-models project, compiled in, so partner models show up before
+    // the API itself lists them and no third party decides this listing.
+    for id in catalog::ids() {
         push_model(&mut data, &mut seen, &id, "mistral-models");
     }
 
@@ -214,66 +229,6 @@ fn push_model(data: &mut Vec<Value>, seen: &mut Vec<String>, id: &str, owned_by:
         "object": "model",
         "owned_by": owned_by,
     }));
-}
-
-/// Model ids from the remote discovery catalog, served from the cache when
-/// fresh and refreshed otherwise. Failures fall back to the last known list.
-async fn discovered_ids(state: &AppState) -> Vec<String> {
-    let Some(url) = state.discovery_url.as_deref() else {
-        return Vec::new();
-    };
-    {
-        let cache = state.discovery_cache.lock().unwrap();
-        if let Some((at, ids)) = cache.as_ref() {
-            if at.elapsed() < DISCOVERY_TTL {
-                return ids.clone();
-            }
-        }
-    }
-    match state.client.get(url).send().await {
-        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-            Ok(doc) => {
-                let ids: Vec<String> = doc["models"]
-                    .as_array()
-                    .map(|models| {
-                        models
-                            .iter()
-                            .filter_map(|m| m.get("api_ids").and_then(|a| a.as_array()))
-                            .flat_map(|ids| {
-                                ids.iter().filter_map(|i| i.as_str()).map(str::to_string)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut cache = state.discovery_cache.lock().unwrap();
-                *cache = Some((std::time::Instant::now(), ids.clone()));
-                ids
-            }
-            Err(e) => {
-                warn!("discovery parse failed for {url}: {e}");
-                cached_ids(state)
-            }
-        },
-        Ok(resp) => {
-            warn!("discovery fetch {url} returned {}", resp.status());
-            cached_ids(state)
-        }
-        Err(e) => {
-            warn!("discovery fetch {url} failed: {e}");
-            cached_ids(state)
-        }
-    }
-}
-
-/// The last successfully discovered ids, if any.
-fn cached_ids(state: &AppState) -> Vec<String> {
-    state
-        .discovery_cache
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|(_, ids)| ids.clone())
-        .unwrap_or_default()
 }
 
 /// The transparent forwarder for every other route.
@@ -334,32 +289,13 @@ async fn forward(
                 map_request_model(&state.models, &mut v);
                 if is_chat_completions {
                     normalize::sanitize_request(&mut v);
-                    let call_type = match headers
+                    let call_type = headers
                         .get(CALL_TYPE_HEADER)
                         .and_then(|v| v.to_str().ok())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                    {
-                        Some(t) => t.to_string(),
-                        None => {
-                            // First LLM call of a session is main_call,
-                            // every follow-up secondary_call (vibe marks the
-                            // first call of each user turn; the proxy cannot
-                            // see turn boundaries, so it counts requests).
-                            let mut counters = state.call_counters.lock().unwrap();
-                            if counters.len() > 10_000 {
-                                counters.clear();
-                            }
-                            let n = counters.entry(affinity_value.clone()).or_insert(0);
-                            *n += 1;
-                            if *n == 1 {
-                                "main_call"
-                            } else {
-                                "secondary_call"
-                            }
-                            .to_string()
-                        }
-                    };
+                        .map(str::to_string)
+                        .unwrap_or_else(|| call_type_from_body(&v).to_string());
                     let message_id = vibe::user_turn_message_id();
                     if let Some(obj) = v.as_object_mut() {
                         obj.insert(
@@ -388,53 +324,57 @@ async fn forward(
         stream_requested
     );
 
-    let mut req = state.client.request(method, &url).bearer_auth(&key);
-
-    req = req.header(AFFINITY_HEADER, &affinity_value);
-    // Vibe's UA on every API call.
-    req = req.header(header::USER_AGENT, state.vibe.user_agent());
-    // The mistralai SDK sets Accept from the stream flag.
-    if is_chat_completions {
-        req = req.header(
-            header::ACCEPT,
-            if stream_requested {
-                "text/event-stream"
-            } else {
-                "application/json"
-            },
-        );
-    }
-
-    for (name, value) in headers.iter() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if HOP_HEADERS.contains(&lower.as_str())
-            || HOP_HEADER_PREFIXES.iter().any(|p| lower.starts_with(p))
-        {
-            continue;
-        }
-        // Skip headers we've already set
-        if lower == AFFINITY_HEADER
-            || lower == SESSION_ID_HEADER
-            || lower == header::ACCEPT.as_str()
-        {
-            continue;
-        }
-        if let Ok(hv) = HeaderValue::from_bytes(value.as_bytes()) {
-            req = req.header(name, hv);
-        }
-    }
-
-    let upstream_resp = match req.body(reqwest::Body::from(body)).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("upstream request to {url} failed: {e}");
-            return openai_error(
-                StatusCode::BAD_GATEWAY,
-                format!("Mistral request failed: {e}"),
-                "server_error",
+    // The builder is rebuilt per attempt so a retried request is byte-identical
+    // to the first one.
+    let build_request = || {
+        let mut req = state.client.request(method.clone(), &url).bearer_auth(&key);
+        req = req.header(AFFINITY_HEADER, &affinity_value);
+        // Vibe's UA on every API call.
+        req = req.header(header::USER_AGENT, state.vibe.user_agent());
+        // The mistralai SDK sets Accept from the stream flag.
+        if is_chat_completions {
+            req = req.header(
+                header::ACCEPT,
+                if stream_requested {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
             );
         }
+        for (name, value) in headers.iter() {
+            let lower = name.as_str().to_ascii_lowercase();
+            if HOP_HEADERS.contains(&lower.as_str())
+                || HOP_HEADER_PREFIXES.iter().any(|p| lower.starts_with(p))
+            {
+                continue;
+            }
+            // Skip headers we've already set
+            if lower == AFFINITY_HEADER
+                || lower == SESSION_ID_HEADER
+                || lower == header::ACCEPT.as_str()
+            {
+                continue;
+            }
+            if let Ok(hv) = HeaderValue::from_bytes(value.as_bytes()) {
+                req = req.header(name, hv);
+            }
+        }
+        req
     };
+
+    let upstream_resp =
+        match send_with_retry(build_request, &body, route, stream_requested).await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("upstream request to {url} failed: {e}");
+                return openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Mistral request failed: {e}"),
+                    "server_error",
+                );
+            }
+        };
 
     let status =
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -575,7 +515,7 @@ pub async fn proxy_any(
     let path = parts.uri.path().to_string();
     let query = parts.uri.query().map(str::to_string);
     let headers = parts.headers.clone();
-    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+    let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY).await {
         Ok(b) => b,
         Err(e) => {
             return openai_error(
@@ -593,10 +533,142 @@ pub async fn models_route(State(state): State<Arc<AppState>>, headers: HeaderMap
     list_models(&state, &headers).await
 }
 
+/// How many times a rate-limited or temporarily unavailable request is
+/// re-sent before the error reaches the client.
+const MAX_ATTEMPTS: usize = 4;
+
+/// Statuses worth re-sending: Mistral rate-limits bursts (429) and its
+/// gateway occasionally answers 502/503/504. Anything else is the client's
+/// problem and is passed through untouched.
+fn is_retryable(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
+
+/// `Retry-After` in seconds, clamped to [1, 30]: an upstream cannot park a
+/// request indefinitely, and a missing header still yields a floor instead of
+/// an immediate hammer. The HTTP-date form is ignored — Mistral sends seconds.
+fn retry_after_secs(headers: &reqwest::header::HeaderMap) -> u64 {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .clamp(1, 30)
+}
+
+/// Send the request, re-sending on a retryable status.
+///
+/// The retry happens on the status line, before any body byte is read, so a
+/// stream that already started is never restarted mid-token. Backoff doubles
+/// per attempt and honours `Retry-After` when the upstream sends one.
+async fn send_with_retry<F>(
+    build: F,
+    body: &axum::body::Bytes,
+    route: &str,
+    stream_requested: bool,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let resp = build().body(body.clone()).send().await?;
+        if !is_retryable(resp.status()) || attempt >= MAX_ATTEMPTS {
+            if is_retryable(resp.status()) {
+                warn!(
+                    "{} /{} still {} after {} attempts, giving up",
+                    if stream_requested { "stream" } else { "request" },
+                    route,
+                    resp.status(),
+                    attempt
+                );
+            }
+            return Ok(resp);
+        }
+        let wait = retry_after_secs(resp.headers()).max(1 << (attempt - 1).min(3));
+        warn!(
+            "{} /{} -> {}, retrying in {}s (attempt {}/{})",
+            if stream_requested { "stream" } else { "request" },
+            route,
+            resp.status(),
+            wait,
+            attempt,
+            MAX_ATTEMPTS
+        );
+        drop(resp);
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+}
+
+/// Build the upstream client.
+///
+/// The timeout is a *read* timeout, not a whole-request one: a chat completion
+/// that streams for twenty minutes is normal, a single byte that never arrives
+/// is not. A total `timeout()` would cut long streams mid-token.
 pub fn build_client(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(timeout)
+        .read_timeout(timeout)
         .connect_timeout(Duration::from_secs(30))
         .build()
         .expect("failed to build HTTP client")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn first_turn_is_main_call() {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(call_type_from_body(&body), "main_call");
+    }
+
+    #[test]
+    fn follow_up_turn_is_secondary_call() {
+        let body = json!({"model": "m", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "again"}
+        ]});
+        assert_eq!(call_type_from_body(&body), "secondary_call");
+    }
+
+    /// Vibe's attribution must not depend on how many requests the proxy has
+    /// seen: the same first turn sent twice is main_call twice.
+    #[test]
+    fn call_type_is_deterministic() {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(call_type_from_body(&body), call_type_from_body(&body));
+        let body2 = json!({"model": "m", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "user", "content": "hi again"}
+        ]});
+        assert_eq!(call_type_from_body(&body2), "main_call");
+    }
+
+    #[test]
+    fn retryable_statuses() {
+        for s in [429, 502, 503, 504] {
+            assert!(is_retryable(StatusCode::from_u16(s).unwrap()), "{s} should retry");
+        }
+        for s in [400, 401, 403, 404, 422, 500, 501] {
+            assert!(!is_retryable(StatusCode::from_u16(s).unwrap()), "{s} should not retry");
+        }
+    }
+
+    #[test]
+    fn retry_after_is_clamped() {
+        let mut h = reqwest::header::HeaderMap::new();
+        assert_eq!(retry_after_secs(&h), 1, "missing header still waits a second");
+        h.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+        assert_eq!(retry_after_secs(&h), 7);
+        h.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(retry_after_secs(&h), 1);
+        h.insert(reqwest::header::RETRY_AFTER, "9999".parse().unwrap());
+        assert_eq!(retry_after_secs(&h), 30);
+        h.insert(reqwest::header::RETRY_AFTER, "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap());
+        assert_eq!(retry_after_secs(&h), 1, "date form falls back to the floor");
+    }
 }

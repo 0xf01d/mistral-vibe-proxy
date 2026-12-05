@@ -116,6 +116,12 @@ pub fn normalize_line(line: &str) -> String {
     }
 }
 
+/// Largest single SSE line the normalizer will buffer. One event is a chunk of
+/// text or one base64 image; 8 MiB is orders of magnitude above a real event
+/// and still finite, so a broken upstream that never sends `\n` cannot grow
+/// this buffer until the proxy is OOM-killed.
+pub const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
+
 /// A byte-stream wrapper that rewrites complete SSE lines through
 /// [`normalize_line`], buffering partial lines so chunk boundaries in the
 /// underlying byte stream don't split an event.
@@ -123,6 +129,7 @@ pub struct SseNormalizer<S> {
     inner: S,
     buf: Vec<u8>,
     done: bool,
+    overflowed: bool,
 }
 
 impl<S> SseNormalizer<S> {
@@ -131,6 +138,7 @@ impl<S> SseNormalizer<S> {
             inner,
             buf: Vec::new(),
             done: false,
+            overflowed: false,
         }
     }
 }
@@ -145,11 +153,24 @@ where
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
+        if self.overflowed {
+            return Poll::Ready(None);
+        }
         loop {
             if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = self.buf.drain(..=pos).collect();
                 let text = String::from_utf8_lossy(&line);
                 return Poll::Ready(Some(Ok(bytes::Bytes::from(normalize_line(&text)))));
+            }
+            if self.buf.len() > MAX_EVENT_BYTES {
+                // A line this long is not a chat chunk. Truncate the stream
+                // with an error instead of buffering without bound.
+                self.overflowed = true;
+                self.buf.clear();
+                return Poll::Ready(Some(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("SSE event exceeded {MAX_EVENT_BYTES} bytes without a newline"),
+                ))));
             }
             if self.done {
                 // No trailing newline on the final line: flush it as-is.
@@ -274,5 +295,46 @@ mod tests {
             .iter()
             .all(|m| m.get("reasoning_content").is_none()));
         assert_eq!(messages[1]["content"], "ok");
+    }
+
+    /// A stream that never emits a newline must not grow the buffer without
+    /// bound: the normalizer gives up with an error instead.
+    #[tokio::test]
+    async fn unterminated_event_overflows_instead_of_growing() {
+        use futures_util::stream;
+        use futures_util::StreamExt as _;
+
+        let chunk = bytes::Bytes::from(vec![b'x'; 1 << 20]); // 1 MiB, no newline
+        let inner = stream::iter((0..32).map(move |_| Ok::<_, std::io::Error>(chunk.clone())));
+        let mut normalizer = SseNormalizer::new(Box::pin(inner));
+        let mut seen_error = false;
+        let mut total = 0usize;
+        while let Some(item) = normalizer.next().await {
+            match item {
+                Ok(b) => total += b.len(),
+                Err(e) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+                    seen_error = true;
+                    break;
+                }
+            }
+        }
+        assert!(seen_error, "unterminated 32 MiB line did not trip the cap");
+        assert!(total <= MAX_EVENT_BYTES, "forwarded {total} bytes before failing");
+    }
+
+    /// Normal-sized events still flow through the capped buffer untouched.
+    #[tokio::test]
+    async fn normal_events_survive_the_cap() {
+        use futures_util::stream;
+        use futures_util::StreamExt as _;
+        let inner = stream::iter(vec![Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+            b"data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}]}\n\n",
+        ))]);
+        let mut normalizer = SseNormalizer::new(Box::pin(inner));
+        let out = normalizer.next().await.unwrap().unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("\"content\":\"hi\""), "got {text}");
+        assert!(!text.contains("\"type\":\"text\""), "array not flattened: {text}");
     }
 }

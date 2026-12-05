@@ -9,6 +9,8 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+# The model catalog is compiled in via include_str!, so it is a build input.
+COPY data ./data
 # Vendored dependency graph is small; a plain release build keeps the Dockerfile
 # honest about what it compiles.
 RUN cargo build --release --locked
