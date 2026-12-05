@@ -58,12 +58,6 @@ const SESSION_ID_HEADER: &str = "x-opencode-session-id";
 /// Per-request override of vibe's call attribution (`x-vibe-call-type`).
 const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 
-/// Largest request body the proxy will buffer. A long conversation with
-/// images sits far below this; anything above it is a client bug, not a
-/// request worth forwarding (and buffering it unbounded is how a proxy gets
-/// OOM-killed). The edge enforces its own, smaller, limit.
-const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
-
 pub struct AppState {
     pub client: reqwest::Client,
     /// Upstream base, e.g. `https://api.mistral.ai/v1` (no trailing slash).
@@ -515,7 +509,9 @@ pub async fn proxy_any(
     let path = parts.uri.path().to_string();
     let query = parts.uri.query().map(str::to_string);
     let headers = parts.headers.clone();
-    let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY).await {
+    // No request-body cap here: the mesh (Istio/Envoy) enforces its own limit
+    // before the request ever reaches this pod.
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
         Ok(b) => b,
         Err(e) => {
             return openai_error(

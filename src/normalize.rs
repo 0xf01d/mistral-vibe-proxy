@@ -319,7 +319,7 @@ mod tests {
                 }
             }
         }
-        assert!(seen_error, "unterminated 32 MiB line did not trip the cap");
+        assert!(seen_error, "unterminated line did not trip the cap");
         assert!(total <= MAX_EVENT_BYTES, "forwarded {total} bytes before failing");
     }
 
