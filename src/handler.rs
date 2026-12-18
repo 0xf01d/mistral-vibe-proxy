@@ -10,7 +10,7 @@
 //! - Forwards x-affinity header (or uses a generated session ID) for Mistral's prompt cache
 //! - Rewrites Mistral's context overflow errors to OpenCode-compatible format
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -58,6 +58,13 @@ const SESSION_ID_HEADER: &str = "x-opencode-session-id";
 /// Per-request override of vibe's call attribution (`x-vibe-call-type`).
 const CALL_TYPE_HEADER: &str = "x-vibe-call-type";
 
+/// One entry of Vibe's own model catalog: canonical id plus its aliases.
+#[derive(Clone, Debug)]
+pub struct CatalogModel {
+    pub id: String,
+    pub aliases: Vec<String>,
+}
+
 pub struct AppState {
     pub client: reqwest::Client,
     /// Upstream base, e.g. `https://api.mistral.ai/v1` (no trailing slash).
@@ -65,6 +72,9 @@ pub struct AppState {
     /// Optional key clients must present to the proxy itself.
     pub proxy_api_key: Option<String>,
     pub models: ModelRegistry,
+    /// Vibe's own model catalog for this account (`{api_base}/model-catalog`),
+    /// cached with a short TTL.
+    pub catalog_cache: Mutex<Option<(std::time::Instant, Vec<CatalogModel>)>>,
     /// The vibe fingerprint stamped onto forwarded requests.
     pub vibe: VibeIdentity,
 }
@@ -140,11 +150,12 @@ fn upstream_path(path: &str) -> &str {
 /// map onto the provider model name, a missing `model` gets vibe's default,
 /// and everything else passes through untouched (unknown Mistral ids stay
 /// valid).
-fn map_request_model(models: &ModelRegistry, body: &mut Value) {
+fn map_request_model(models: &ModelRegistry, catalog: &[CatalogModel], body: &mut Value) {
     if let Some(obj) = body.as_object_mut() {
         match obj.get("model").and_then(|m| m.as_str()) {
             Some(model) if model != "vibe-default" => {
-                let resolved = models.resolve(model);
+                let resolved = resolve_catalog_model(catalog, model)
+                    .unwrap_or_else(|| models.resolve(model));
                 if resolved != model {
                     obj.insert("model".to_string(), Value::String(resolved));
                 }
@@ -159,9 +170,23 @@ fn map_request_model(models: &ModelRegistry, body: &mut Value) {
     }
 }
 
-/// Merge the upstream /models listing with the vendored catalog and the
-/// proxy's own registry, always returning the OpenAI
-/// `{"object": "list", "data": [...]}` shape.
+/// How long a successful model-catalog fetch is trusted.
+const CATALOG_TTL: Duration = Duration::from_secs(300);
+
+/// Map an id, or one of the catalog's aliases, onto its canonical model id.
+fn resolve_catalog_model(catalog: &[CatalogModel], model: &str) -> Option<String> {
+    if catalog.iter().any(|m| m.id == model) {
+        return Some(model.to_string());
+    }
+    catalog
+        .iter()
+        .find(|m| m.aliases.iter().any(|a| a == model))
+        .map(|m| m.id.clone())
+}
+
+/// `/v1/models`: Vibe's own catalog for this account, which is what the CLI
+/// itself lists. Falls back to the raw upstream listing only when the catalog
+/// cannot be fetched.
 async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
     if let Err(resp) = check_auth(state, headers) {
         return *resp;
@@ -170,43 +195,51 @@ async fn list_models(state: &AppState, headers: &HeaderMap) -> Response {
     let mut data: Vec<Value> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
 
-    // Live upstream listing first: it carries rich metadata per model.
-    if let Some(key) = key::resolve_api_key() {
-        match state
-            .client
-            .get(format!("{}/models", state.api_base))
-            .bearer_auth(&key)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(bytes) = resp.bytes().await {
-                    if let Ok(Value::Object(ref obj)) = serde_json::from_slice::<Value>(&bytes) {
-                        if let Some(Value::Array(items)) = obj.get("data") {
-                            for item in items {
-                                if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
-                                    push_model(&mut data, &mut seen, id, "mistralai");
+    let entries = catalog(state).await;
+    if entries.is_empty() {
+        if let Some(key) = key::resolve_api_key() {
+            match state
+                .client
+                .get(format!("{}/models", state.api_base))
+                .bearer_auth(&key)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if let Ok(Value::Object(ref obj)) = serde_json::from_slice::<Value>(&bytes) {
+                            if let Some(Value::Array(items)) = obj.get("data") {
+                                for item in items {
+                                    if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
+                                        push_model(&mut data, &mut seen, id, "mistralai");
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                Ok(resp) => warn!("upstream /models returned {}", resp.status()),
+                Err(e) => warn!("upstream /models request failed: {e}"),
             }
-            Ok(resp) => warn!("upstream /models returned {}", resp.status()),
-            Err(e) => warn!("upstream /models request failed: {e}"),
+        }
+    } else {
+        for entry in &entries {
+            push_model(&mut data, &mut seen, &entry.id, "vibe-catalog");
         }
     }
 
-    // Vendored catalog: ids scraped from docs.mistral.ai by the
-    // mistral-models project, compiled in, so partner models show up before
-    // the API itself lists them and no third party decides this listing.
+    // Vendored catalog ids compiled in: partner models surface even when the
+    // live catalog omits them, without a third party deciding the listing.
     for id in catalog::ids() {
         push_model(&mut data, &mut seen, &id, "mistral-models");
     }
 
-    // Local registry last, so config aliases always resolve in listings.
-    for id in &state.models.ids {
-        push_model(&mut data, &mut seen, id, "mistral-vibe");
+    // Local registry only in the fallback listing, so the catalog stays the
+    // single source of truth when it is reachable.
+    if entries.is_empty() {
+        for id in &state.models.ids {
+            push_model(&mut data, &mut seen, id, "mistral-vibe");
+        }
     }
 
     Json(serde_json::json!({ "object": "list", "data": data })).into_response()
@@ -223,6 +256,83 @@ fn push_model(data: &mut Vec<Value>, seen: &mut Vec<String>, id: &str, owned_by:
         "object": "model",
         "owned_by": owned_by,
     }));
+}
+
+/// Vibe's model catalog for this account: the endpoint the official CLI uses
+/// (`/model-catalog?surface=vibe-code`). Unlike `/v1/models`, which lists every
+/// model the API exposes, this reflects what the plan actually entitles.
+async fn catalog(state: &AppState) -> Vec<CatalogModel> {
+    if let Some((at, items)) = state.catalog_cache.lock().unwrap().as_ref() {
+        if at.elapsed() < CATALOG_TTL {
+            return items.clone();
+        }
+    }
+    let Some(key) = key::resolve_api_key() else {
+        return cached_catalog(state);
+    };
+    let url = format!("{}/model-catalog?surface=vibe-code", state.api_base);
+    match state.client.get(&url).bearer_auth(&key).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(doc) => {
+                let items = catalog_from_doc(&doc);
+                if items.is_empty() {
+                    warn!("model-catalog returned no models");
+                    return cached_catalog(state);
+                }
+                *state.catalog_cache.lock().unwrap() =
+                    Some((std::time::Instant::now(), items.clone()));
+                items
+            }
+            Err(e) => {
+                warn!("model-catalog parse failed: {e}");
+                cached_catalog(state)
+            }
+        },
+        Ok(resp) => {
+            warn!("model-catalog returned {}", resp.status());
+            cached_catalog(state)
+        }
+        Err(e) => {
+            warn!("model-catalog request failed: {e}");
+            cached_catalog(state)
+        }
+    }
+}
+
+fn catalog_from_doc(doc: &Value) -> Vec<CatalogModel> {
+    doc.get("models")
+        .and_then(|m| m.as_array())
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|m| {
+                    let id = m.get("id").and_then(|i| i.as_str())?.to_string();
+                    let aliases = m
+                        .get("aliases")
+                        .and_then(|a| a.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(CatalogModel { id, aliases })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The last successfully fetched catalog, if any.
+fn cached_catalog(state: &AppState) -> Vec<CatalogModel> {
+    state
+        .catalog_cache
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|(_, items)| items.clone())
+        .unwrap_or_default()
 }
 
 /// The transparent forwarder for every other route.
@@ -280,7 +390,8 @@ async fn forward(
     let body: axum::body::Bytes = if route.ends_with("/completions") {
         match parsed {
             Some(mut v) => {
-                map_request_model(&state.models, &mut v);
+                let catalog_entries = catalog(state).await;
+                map_request_model(&state.models, &catalog_entries, &mut v);
                 if is_chat_completions {
                     normalize::sanitize_request(&mut v);
                     let call_type = headers

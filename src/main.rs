@@ -7,7 +7,7 @@ mod overflow;
 mod vibe;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::routing::{any, get};
@@ -58,6 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         vibe_identity.client_name
     );
     let state = Arc::new(AppState {
+        catalog_cache: Mutex::new(None),
         client: build_client(timeout),
         api_base,
         proxy_api_key,
